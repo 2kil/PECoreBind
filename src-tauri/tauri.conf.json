@@ -13,13 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "进程亲和性管理器",
+        "title": "270K Plus管理器",
         "width": 900,
         "height": 650,
         "minWidth": 900,
         "minHeight": 650,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "visible": false
       }
     ],
     "security": { "csp": null }

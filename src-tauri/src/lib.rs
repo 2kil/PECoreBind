@@ -5,6 +5,7 @@ mod config;
 mod error;
 mod logger;
 mod monitor;
+mod power;
 mod priority;
 mod process;
 mod startup;
@@ -84,13 +85,20 @@ fn set_monitor_paused(paused: bool, state: State<'_, AppState>) -> Result<(), St
 #[tauri::command]
 fn set_start_with_windows(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
     startup::set_enabled(enabled)?;
+    // 以系统真实状态为准，避免计划任务被策略删除后界面仍然显示已开启。
+    let actual = startup::is_enabled();
+    if actual != enabled { return Err(format!("开机启动注册失败：{}", if enabled { "计划任务不存在" } else { "计划任务仍然存在" })); }
     let mut next = state.config.lock().map_err(|e| e.to_string())?.clone();
     next.general.start_with_windows = enabled;
     config::save(&next).map_err(|e| e.to_string())?;
     state.runtime.lock().map_err(|e| e.to_string())?.config_error = None;
     *state.config.lock().map_err(|e| e.to_string())? = next;
+    append_log(if enabled { "已开启开机启动（登录计划任务，最高权限）" } else { "已关闭开机启动" });
     Ok(())
 }
+
+#[tauri::command]
+fn list_power_plans() -> Vec<power::PowerPlan> { power::list_plans() }
 
 #[tauri::command]
 fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus, String> { state.runtime.lock().map(|status| status.clone()).map_err(|e| e.to_string()) }
@@ -170,7 +178,7 @@ fn write_log(path: &Path, message: &str) -> std::io::Result<()> {
 
 fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+    use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
     let show = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
     let apply = MenuItem::with_id(app, "apply", "立即应用", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "暂停监控", true, None::<&str>)?;
@@ -179,9 +187,18 @@ fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &apply, &pause, &resume, &startup_item, &quit])?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))?;
-    TrayIconBuilder::new().icon(icon).menu(&menu).tooltip("进程亲和性管理器").on_tray_icon_event(|app, event| {
-        if matches!(event, TrayIconEvent::DoubleClick { .. }) {
-            if let Some(window) = app.app_handle().get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); }
+    TrayIconBuilder::new().icon(icon).menu(&menu).show_menu_on_left_click(false).tooltip("270K Plus管理器").on_tray_icon_event(|app, event| {
+        // 左键单击（含双击的首击）直接唤出主窗口；菜单改为仅在右键时弹出。
+        let open = matches!(
+            event,
+            TrayIconEvent::Click { button: MouseButton::Left, .. } | TrayIconEvent::DoubleClick { .. }
+        );
+        if open {
+            if let Some(window) = app.app_handle().get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
         }
     }).on_menu_event(|app, event| {
         match event.id().as_ref() {
@@ -189,7 +206,20 @@ fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
             "apply" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Scan).ok()); } },
             "pause" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Pause).ok()); } },
             "resume" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Resume).ok()); } },
-            "startup" => { if let Some(state) = app.try_state::<AppState>() { if let Ok(mut config) = state.config.lock() { let enabled = !config.general.start_with_windows; if startup::set_enabled(enabled).is_ok() { config.general.start_with_windows = enabled; let _ = config::save(&config); } } } },
+            "startup" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let enabled = state.config.lock().map(|config| !config.general.start_with_windows).unwrap_or(true);
+                    match startup::set_enabled(enabled) {
+                        Ok(()) if startup::is_enabled() == enabled => {
+                            if let Ok(mut config) = state.config.lock() { config.general.start_with_windows = enabled; let _ = config::save(&config); }
+                            let _ = app.emit("startup-changed", enabled);
+                            append_log(if enabled { "托盘：已开启开机启动" } else { "托盘：已关闭开机启动" });
+                        }
+                        Ok(()) => append_log("托盘：开机启动状态未生效，请检查计划任务「270K Plus管理器」"),
+                        Err(error) => append_log(&format!("托盘：切换开机启动失败：{error}")),
+                    }
+                }
+            },
             "quit" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Stop).ok()); } app.exit(0); },
             _ => {}
         }
@@ -200,7 +230,7 @@ fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
 pub fn run() {
     let _ = logger::init();
     if let Err(error) = process::enable_debug_privilege() { append_log(&format!("无法启用调试权限：{}", error)); }
-    let (config, config_error) = match config::load() {
+    let (mut config, config_error) = match config::load() {
         Ok(config) => (config, None),
         Err(error) => {
             let message = error.to_string();
@@ -208,12 +238,27 @@ pub fn run() {
             (Config::default(), Some(message))
         }
     };
+    let autostart_launch = startup::is_autostart_launch();
+    if startup::is_enabled() {
+        // 程序被移动或重装后，计划任务里的路径会失效，这里静默刷新一次。
+        if !autostart_launch {
+            if let Err(error) = startup::set_enabled(true) { append_log(&format!("刷新开机启动项失败：{error}")); }
+        }
+        if !config.general.start_with_windows {
+            config.general.start_with_windows = true;
+            let _ = config::save(&config);
+        }
+    } else if config.general.start_with_windows {
+        config.general.start_with_windows = false;
+        let _ = config::save(&config);
+        append_log("开机启动的计划任务已不存在，已同步关闭该选项");
+    }
     let logical_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
     monitor::spawn(config.clone(), logical_cpus, command_rx, event_tx);
     let state = AppState { config: Mutex::new(config.clone()), monitor_tx: Mutex::new(command_tx), runtime: Mutex::new(RuntimeStatus { enabled: config.general.enabled, paused: false, logical_cpus, processor_group_supported: logical_cpus <= 64, permission_denied: false, config_error }) };
-    let builder = tauri::Builder::default().manage(state).invoke_handler(tauri::generate_handler![get_config, save_config, list_running_processes, get_rule_snapshots, get_logs, clear_logs, scan_now, apply_all, set_monitor_paused, set_start_with_windows, get_runtime_status, delete_process_rule]);
+    let builder = tauri::Builder::default().manage(state).invoke_handler(tauri::generate_handler![get_config, save_config, list_running_processes, get_rule_snapshots, get_logs, clear_logs, scan_now, apply_all, set_monitor_paused, set_start_with_windows, get_runtime_status, delete_process_rule, list_power_plans]);
     builder.setup(move |app| {
         create_tray(app)?;
         if let Some(window) = app.get_webview_window("main") {
@@ -225,6 +270,13 @@ pub fn run() {
             }
             let window_handle = window.clone();
             let app_handle = app.handle().clone();
+            // 窗口在配置中初始隐藏，这里按启动来源决定是否显示，避免首帧白屏闪烁。
+            if autostart_launch {
+                let _ = window.hide();
+                append_log("已由开机自启启动，主窗口保持隐藏，可在托盘图标中打开");
+            } else {
+                let _ = window.show();
+            }
             window.on_window_event(move |event| {
                 match event {
                     WindowEvent::Resized(size) => {
@@ -248,7 +300,7 @@ pub fn run() {
             });
         }
         let handle = app.handle().clone();
-        std::thread::spawn(move || { while let Ok(event) = event_rx.recv() { if let Event::Applied { result, rule_name } = &event { let line = format!("{} PID={} {}", rule_name, result.pid, result.message); append_log(&line); if !result.ok && result.message.contains("错误码 5") { if let Some(state) = handle.try_state::<AppState>() { if let Ok(mut runtime) = state.runtime.lock() { runtime.permission_denied = true; } } } } if let Event::Status { message, paused } = &event { append_log(message); if let Some(state) = handle.try_state::<AppState>() { if let Ok(mut runtime) = state.runtime.lock() { runtime.paused = *paused; } } } let _ = handle.emit("monitor-event", event); } });
+        std::thread::spawn(move || { while let Ok(event) = event_rx.recv() { if let Event::Applied { result, rule_name } = &event { let line = format!("{} PID={} {}", rule_name, result.pid, result.message); append_log(&line); if !result.ok && result.message.contains("错误码 5") { if let Some(state) = handle.try_state::<AppState>() { if let Ok(mut runtime) = state.runtime.lock() { runtime.permission_denied = true; } } } } if let Event::Status { message, paused } = &event { append_log(message); if let Some(state) = handle.try_state::<AppState>() { if let Ok(mut runtime) = state.runtime.lock() { runtime.paused = *paused; } } } if let Event::LowPower { message, .. } = &event { append_log(message); } let _ = handle.emit("monitor-event", event); } });
         Ok(())
     }).run(tauri::generate_context!()).expect("Tauri 运行失败");
 }
