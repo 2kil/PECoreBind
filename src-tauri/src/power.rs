@@ -16,6 +16,32 @@ pub struct PowerPlan {
     pub active: bool,
 }
 
+/// 低功耗状态机依赖的系统电源接口，测试时可替换为假实现。
+pub trait PowerBackend {
+    fn active_plan(&self) -> Option<PowerPlan>;
+    fn find_plan(&self, guid: &str) -> Option<PowerPlan>;
+    fn set_active(&self, guid: &str) -> Result<(), String>;
+    fn idle_duration(&self) -> Option<Duration>;
+}
+
+/// 真实的 Windows 电源接口。
+pub struct SystemPower;
+
+impl PowerBackend for SystemPower {
+    fn active_plan(&self) -> Option<PowerPlan> {
+        active_plan()
+    }
+    fn find_plan(&self, guid: &str) -> Option<PowerPlan> {
+        find_plan(guid)
+    }
+    fn set_active(&self, guid: &str) -> Result<(), String> {
+        set_active(guid)
+    }
+    fn idle_duration(&self) -> Option<Duration> {
+        idle_duration()
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::PowerPlan;
@@ -27,9 +53,9 @@ mod win {
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
-    pub fn list_plans() -> Vec<PowerPlan> {
-        let active = active_plan_guid();
-        let mut plans: Vec<PowerPlan> = Vec::new();
+    /// 枚举本机所有电源方案的 GUID（去重，保持系统顺序）。
+    fn scheme_guids() -> Vec<GUID> {
+        let mut guids: Vec<GUID> = Vec::new();
         let mut index = 0u32;
         loop {
             let mut guid = GUID::zeroed();
@@ -49,17 +75,26 @@ mod win {
                 break;
             }
             index += 1;
-            let text = guid_to_string(&guid);
-            if plans.iter().any(|plan| plan.guid == text) {
-                continue;
+            if !guids.contains(&guid) {
+                guids.push(guid);
             }
-            plans.push(PowerPlan {
-                name: friendly_name(&guid).unwrap_or_else(|| text.clone()),
-                active: active.as_ref().map(guid_to_string).as_deref() == Some(text.as_str()),
-                guid: text,
-            });
         }
-        plans
+        guids
+    }
+
+    pub fn list_plans() -> Vec<PowerPlan> {
+        let active = active_plan_guid();
+        scheme_guids()
+            .into_iter()
+            .map(|guid| {
+                let text = guid_to_string(&guid);
+                PowerPlan {
+                    name: friendly_name(&guid).unwrap_or_else(|| text.clone()),
+                    active: active == Some(guid),
+                    guid: text,
+                }
+            })
+            .collect()
     }
 
     pub fn active_plan() -> Option<PowerPlan> {
@@ -72,13 +107,17 @@ mod win {
         })
     }
 
+    /// 只有本机确实存在该方案时才返回；格式正确但已被删除的 GUID 返回 `None`。
     pub fn find_plan(guid_text: &str) -> Option<PowerPlan> {
         let guid = guid_from_string(guid_text)?;
+        if !scheme_guids().contains(&guid) {
+            return None;
+        }
         let text = guid_to_string(&guid);
         Some(PowerPlan {
             name: friendly_name(&guid).unwrap_or_else(|| text.clone()),
+            active: active_plan_guid() == Some(guid),
             guid: text,
-            active: active_plan_guid().map(|item| guid_to_string(&item) == guid_text).unwrap_or(false),
         })
     }
 
@@ -88,7 +127,7 @@ mod win {
         if status == WIN32_ERROR(0) {
             Ok(())
         } else {
-            Err(format!("切换电源计划失败：{status:?}"))
+            Err(format!("系统返回错误码 {}", status.0))
         }
     }
 
@@ -268,6 +307,16 @@ mod tests {
         assert_eq!(after.map(|plan| plan.guid), Some(target.guid.clone()));
         assert!(restored.is_ok(), "恢复原方案失败：{restored:?}");
         assert_eq!(final_plan.map(|plan| plan.guid), Some(original.guid));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_plan_rejects_missing_scheme_and_normalizes_case() {
+        assert!(find_plan("00000000-1111-2222-3333-444444444444").is_none(), "不存在的方案不应返回");
+        let active = active_plan().expect("无法读取当前电源计划");
+        let found = find_plan(&active.guid.to_uppercase()).expect("大写 GUID 应能找到");
+        assert_eq!(found.guid, active.guid);
+        assert!(found.active);
     }
 
     #[cfg(windows)]

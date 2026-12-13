@@ -1,14 +1,40 @@
-use crate::{config::{self, Config}, power, process::{self, ApplyResult}};
+use crate::{
+    affinity::CpuTopology,
+    config::{self, Config, ProcessRule},
+    low_power::LowPowerController,
+    power::SystemPower,
+    process::{self, ApplyResult, ProcessInfo},
+};
 use serde::Serialize;
-use std::{collections::{HashMap, HashSet}, sync::mpsc::{Receiver, Sender}, thread, time::{Duration, Instant}};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant},
+};
 
-#[derive(Debug)] pub enum Command { Scan, SetConfig(Config), Pause, Resume, Stop }
+#[derive(Debug)]
+pub enum Command {
+    Scan,
+    SetConfig(Config),
+    Pause,
+    Resume,
+    Stop,
+}
 
 /// 低功耗判定的轮询周期。电源计划切换的判定精度由此决定，与监控间隔解耦。
 const POWER_POLL: Duration = Duration::from_secs(5);
+/// 应用失败后的首次重试间隔，之后每次失败翻倍，最长 10 分钟。
+const RETRY_BASE: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RuleSnapshot { pub index: usize, pub name: String, pub running: bool, pub pids: Vec<u32> }
+pub struct RuleSnapshot {
+    pub index: usize,
+    pub name: String,
+    pub running: bool,
+    pub pids: Vec<u32>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data")]
@@ -19,196 +45,185 @@ pub enum Event {
     LowPower { active: bool, plan: Option<String>, message: String },
 }
 
-/// 低功耗状态机。`saved` 记录进入低功耗前用户正在使用的电源计划，退出时据此还原。
-#[derive(Default)]
-struct LowPowerState {
-    active: bool,
-    saved: Option<power::PowerPlan>,
-    idle_guid: Option<String>,
-    last_error: Option<String>,
-    /// 已确认"无需切换"（当前方案就是目标方案，或目标方案不存在）。
-    /// 用于避免在长闲置期间反复查询电源计划——那两次查询各约 250 微秒，
-    /// 相比读取闲置时长的 8 纳秒高出数个数量级。
-    settled: bool,
-}
-
 fn scan_interval(config: &Config) -> Duration {
-    Duration::from_millis(config.general.interval_ms.clamp(config::INTERVAL_OPTIONS[0], config::INTERVAL_OPTIONS[2]))
+    Duration::from_millis(
+        config
+            .general
+            .interval_ms
+            .clamp(config::INTERVAL_OPTIONS[0], config::INTERVAL_OPTIONS[2]),
+    )
 }
 
-/// 每次低功耗轮询需要执行的动作，抽成纯函数以便单元测试。
-#[derive(Debug, PartialEq, Eq)]
-enum LowPowerAction { Idle, Enter, Restore }
+/// 规则下标、PID、启动时间。启动时间用于区分 PID 复用后的新进程。
+type ProcessKey = (usize, u32, u64);
 
-fn decide(enabled: bool, idle: Option<Duration>, threshold: Duration, active: bool) -> LowPowerAction {
-    if !enabled {
-        return if active { LowPowerAction::Restore } else { LowPowerAction::Idle };
-    }
-    // 读不到闲置时长时保持现状，避免误切或误还原。
-    let Some(idle) = idle else { return LowPowerAction::Idle; };
-    if idle >= threshold {
-        if active { LowPowerAction::Idle } else { LowPowerAction::Enter }
-    } else if active {
-        LowPowerAction::Restore
-    } else {
-        LowPowerAction::Idle
-    }
+struct Failure {
+    retry_at: Instant,
+    delay: Duration,
+    message: String,
 }
 
-fn low_power_tick(config: &Config, state: &mut LowPowerState, tx: &Sender<Event>) {
-    let threshold = Duration::from_secs(config.low_power.idle_minutes.saturating_mul(60));
-    let idle = power::idle_duration();
-    if !idle.map(|value| value >= threshold).unwrap_or(false) {
-        // 一旦结束闲置，就允许下一个闲置周期重新判定。
-        state.settled = false;
+/// 扫描状态：成功缓存、失败退避和上次快照。只保留仍在运行的进程，避免长期运行后无限增长。
+#[derive(Default)]
+pub struct Scanner {
+    applied: HashSet<ProcessKey>,
+    failures: HashMap<ProcessKey, Failure>,
+    last_snapshots: Option<Vec<RuleSnapshot>>,
+}
+
+impl Scanner {
+    pub fn reset(&mut self) {
+        self.applied.clear();
+        self.failures.clear();
     }
-    match decide(config.low_power.enabled, idle, threshold, state.active) {
-        LowPowerAction::Idle => {}
-        LowPowerAction::Enter => {
-            if !state.settled {
-                enter_low_power(config, state, tx);
-            }
+
+    /// 配置变化时只让改动过的规则重新应用；切换自动监控开关时全部重新应用。
+    pub fn retain_unchanged(&mut self, old: &Config, new: &Config) {
+        if old.general.enabled != new.general.enabled {
+            self.reset();
+            return;
         }
-        LowPowerAction::Restore => restore_power_plan(
-            state,
-            tx,
-            if config.low_power.enabled { "检测到用户活动" } else { "低功耗模式已关闭" },
-        ),
+        let same = |index: usize| old.processes.get(index) == new.processes.get(index);
+        self.applied.retain(|key| same(key.0));
+        self.failures.retain(|key, _| same(key.0));
     }
-}
 
-fn enter_low_power(config: &Config, state: &mut LowPowerState, tx: &Sender<Event>) {
-    let Some(target) = power::find_plan(&config.low_power.idle_plan) else {
-        report_error(state, tx, "低功耗：配置的电源计划在本机不存在，请在“低功耗模式”中重新选择");
-        state.settled = true;
-        return;
-    };
-    let current = power::active_plan();
-    if current.as_ref().map(|plan| plan.guid == target.guid).unwrap_or(false) {
-        // 当前已经是目标方案（用户本来就在用该计划，或刚被手动切过来），
-        // 不做任何写入，也不进入 active 状态，避免恢复时把用户自己的选择改掉。
-        state.settled = true;
-        return;
-    }
-    match power::set_active(&target.guid) {
-        Ok(()) => {
-            let from = current.as_ref().map(|plan| plan.name.clone()).unwrap_or_else(|| "未知".into());
-            let message = format!(
-                "低功耗：闲置已达 {} 分钟，电源计划「{from}」→「{}」",
-                config.low_power.idle_minutes, target.name
-            );
-            state.active = true;
-            state.saved = current;
-            state.idle_guid = Some(target.guid.clone());
-            state.last_error = None;
-            let _ = tx.send(Event::LowPower { active: true, plan: Some(target.name), message });
-        }
-        Err(error) => report_error(state, tx, &format!("低功耗：切换电源计划失败，{error}")),
-    }
-}
-
-fn restore_power_plan(state: &mut LowPowerState, tx: &Sender<Event>, reason: &str) {
-    if !state.active {
-        return;
-    }
-    state.active = false;
-    let idle_guid = state.idle_guid.take();
-    let Some(saved) = state.saved.take() else {
-        let _ = tx.send(Event::LowPower {
-            active: false,
-            plan: None,
-            message: format!("低功耗：{reason}，但未记录到切换前的电源计划，请手动确认电源设置"),
-        });
-        return;
-    };
-    let current = power::active_plan();
-    let current_guid = current.as_ref().map(|plan| plan.guid.clone()).unwrap_or_default();
-    // 用户在闲置期间手动改过电源计划时尊重其选择，不做覆盖。
-    if idle_guid.as_deref() != Some(current_guid.as_str()) {
-        let name = current.map(|plan| plan.name).unwrap_or_else(|| "未知".into());
-        let _ = tx.send(Event::LowPower {
-            active: false,
-            plan: Some(name.clone()),
-            message: format!("低功耗：{reason}，电源计划已被手动改为「{name}」，跳过自动恢复"),
-        });
-        return;
-    }
-    match power::set_active(&saved.guid) {
-        Ok(()) => {
-            let _ = tx.send(Event::LowPower {
-                active: false,
-                plan: Some(saved.name.clone()),
-                message: format!("低功耗：{reason}，电源计划已恢复为「{}」", saved.name),
+    /// 匹配进程并生成快照；`apply` 为 false（暂停或关闭监控）时只刷新运行状态，不修改进程。
+    pub fn scan(
+        &mut self,
+        config: &Config,
+        processes: &[ProcessInfo],
+        apply: bool,
+        now: Instant,
+        tx: &Sender<Event>,
+        mut applier: impl FnMut(&ProcessInfo, &ProcessRule) -> ApplyResult,
+    ) {
+        let mut snapshots = Vec::new();
+        let mut live = HashSet::new();
+        for (index, rule) in config.processes.iter().enumerate().filter(|(_, rule)| rule.enabled) {
+            let matches = process::matching_from(processes, rule);
+            snapshots.push(RuleSnapshot {
+                index,
+                name: rule.name.clone(),
+                running: !matches.is_empty(),
+                pids: matches.iter().map(|item| item.pid).collect(),
             });
-        }
-        Err(error) => report_error(state, tx, &format!("低功耗：恢复电源计划失败，{error}")),
-    }
-}
-
-/// 同类错误只记录一次，避免每 5 秒刷屏。
-fn report_error(state: &mut LowPowerState, tx: &Sender<Event>, message: &str) {
-    if state.last_error.as_deref() == Some(message) {
-        return;
-    }
-    state.last_error = Some(message.to_owned());
-    let _ = tx.send(Event::LowPower { active: false, plan: None, message: message.to_owned() });
-}
-
-pub fn spawn(mut config: Config, logical_cpus: usize, rx: Receiver<Command>, tx: Sender<Event>) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut paused = false;
-        let mut cache = HashSet::<(usize, u32, String, u64)>::new();
-        let mut retry_after = HashMap::<(usize, u32, String, u64), Instant>::new();
-        let mut system = sysinfo::System::new();
-        let mut last_snapshots: Option<Vec<RuleSnapshot>> = None;
-        let mut scan = |config: &Config, cache: &mut HashSet<(usize, u32, String, u64)>, retry_after: &mut HashMap<(usize, u32, String, u64), Instant>| {
-            let mut snapshots = Vec::new();
-            let processes = if config.processes.iter().any(|rule| rule.enabled) { process::list_processes_with_system(&mut system) } else { Vec::new() };
-            for (index, rule) in config.processes.iter().enumerate().filter(|(_, rule)| rule.enabled) {
-                let matches = process::matching_from(&processes, rule);
-                let pids = matches.iter().map(|item| item.pid).collect::<Vec<_>>();
-                snapshots.push(RuleSnapshot { index, name: rule.name.clone(), running: !pids.is_empty(), pids });
-                for item in matches {
-                    let key = (index, item.pid, rule.name.clone(), item.start_time);
-                    let retry_ready = retry_after.get(&key).map(|time| time.elapsed() >= Duration::from_secs(5)).unwrap_or(true);
-                    if !cache.contains(&key) && retry_ready {
-                        let result = process::apply(&item, rule, logical_cpus);
-                        if result.ok { cache.insert(key.clone()); retry_after.remove(&key); } else { retry_after.insert(key.clone(), Instant::now()); }
-                        let _ = tx.send(Event::Applied { rule_name: rule.name.clone(), result });
-                    }
+            if !apply {
+                continue;
+            }
+            for item in matches {
+                let key = (index, item.pid, item.start_time);
+                live.insert(key);
+                let waiting = self.failures.get(&key).is_some_and(|failure| now < failure.retry_at);
+                if self.applied.contains(&key) || waiting {
+                    continue;
+                }
+                let result = applier(item, rule);
+                let report = if result.ok {
+                    self.applied.insert(key);
+                    self.failures.remove(&key);
+                    true
+                } else if let Some(failure) = self.failures.get_mut(&key) {
+                    // 同一进程反复失败时只在原因变化时记录，避免挤掉其他日志。
+                    failure.delay = (failure.delay * 2).min(RETRY_MAX);
+                    failure.retry_at = now + failure.delay;
+                    let changed = failure.message != result.message;
+                    failure.message.clone_from(&result.message);
+                    changed
+                } else {
+                    self.failures.insert(
+                        key,
+                        Failure { retry_at: now + RETRY_BASE, delay: RETRY_BASE, message: result.message.clone() },
+                    );
+                    true
+                };
+                if report {
+                    let _ = tx.send(Event::Applied { rule_name: rule.name.clone(), result });
                 }
             }
-            if last_snapshots.as_ref() != Some(&snapshots) {
-                last_snapshots = Some(snapshots.clone());
-                let _ = tx.send(Event::Snapshot { rules: snapshots });
-            }
+        }
+        if apply {
+            self.applied.retain(|key| live.contains(key));
+            self.failures.retain(|key, _| live.contains(key));
+        }
+        if self.last_snapshots.as_ref() != Some(&snapshots) {
+            self.last_snapshots = Some(snapshots.clone());
+            let _ = tx.send(Event::Snapshot { rules: snapshots });
+        }
+    }
+}
+
+pub fn spawn(
+    mut config: Config,
+    topology: CpuTopology,
+    rx: Receiver<Command>,
+    tx: Sender<Event>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut paused = false;
+        let mut scanner = Scanner::default();
+        let mut system = sysinfo::System::new();
+        let mut low = LowPowerController::new(SystemPower, Some(config::low_power_state_path()));
+        let mut scan = |config: &Config, paused: bool, scanner: &mut Scanner| {
+            let processes = if config.processes.iter().any(|rule| rule.enabled) {
+                process::list_processes_with_system(&mut system)
+            } else {
+                Vec::new()
+            };
+            let apply = !paused && config.general.enabled;
+            scanner.scan(config, &processes, apply, Instant::now(), &tx, |item, rule| {
+                process::apply(item, rule, topology)
+            });
         };
-        if config.general.enabled { scan(&config, &mut cache, &mut retry_after); }
+        low.recover(&tx);
+        scan(&config, paused, &mut scanner);
+        low.tick(&config, &tx);
         let mut next_scan = Instant::now() + scan_interval(&config);
-        let mut low = LowPowerState::default();
         loop {
             // 等待时间取「距下次扫描的剩余时间」与「低功耗轮询周期」的较小值，
             // 这样扫描间隔仍是用户选择的 30 秒/1 分钟/10 分钟，而闲置判定每 5 秒一次。
             let remaining = next_scan.saturating_duration_since(Instant::now());
-            let wait = if config.low_power.enabled { remaining.min(POWER_POLL) } else { remaining };
+            let wait = if low.needs_polling(&config) { remaining.min(POWER_POLL) } else { remaining };
             match rx.recv_timeout(wait) {
-                Ok(Command::Scan) => { cache.clear(); retry_after.clear(); if !paused && config.general.enabled { scan(&config, &mut cache, &mut retry_after); } next_scan = Instant::now() + scan_interval(&config); },
-                Ok(Command::SetConfig(next)) => {
-                    let low_power_disabled = !next.low_power.enabled;
-                    config = next;
-                    cache.clear(); retry_after.clear();
-                    if !paused && config.general.enabled { scan(&config, &mut cache, &mut retry_after); }
+                Ok(Command::Scan) => {
+                    scanner.reset();
+                    scan(&config, paused, &mut scanner);
                     next_scan = Instant::now() + scan_interval(&config);
-                    low.settled = false;
-                    if low_power_disabled { restore_power_plan(&mut low, &tx, "低功耗模式已关闭"); }
-                },
-                Ok(Command::Pause) => { paused = true; let _ = tx.send(Event::Status { message: "监控已暂停".into(), paused }); },
-                Ok(Command::Resume) => { paused = false; let _ = tx.send(Event::Status { message: "监控已恢复".into(), paused }); cache.clear(); retry_after.clear(); if config.general.enabled { scan(&config, &mut cache, &mut retry_after); } },
-                Ok(Command::Stop) => { restore_power_plan(&mut low, &tx, "程序退出"); break; },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => { if Instant::now() >= next_scan { if !paused && config.general.enabled { scan(&config, &mut cache, &mut retry_after); } next_scan = Instant::now() + scan_interval(&config); } },
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { restore_power_plan(&mut low, &tx, "监控线程结束"); break; },
+                }
+                Ok(Command::SetConfig(next)) => {
+                    scanner.retain_unchanged(&config, &next);
+                    config = next;
+                    scan(&config, paused, &mut scanner);
+                    next_scan = Instant::now() + scan_interval(&config);
+                    low.reset_settled();
+                }
+                Ok(Command::Pause) => {
+                    paused = true;
+                    let _ = tx.send(Event::Status { message: "监控已暂停".into(), paused });
+                }
+                Ok(Command::Resume) => {
+                    paused = false;
+                    let _ = tx.send(Event::Status { message: "监控已恢复".into(), paused });
+                    scanner.reset();
+                    scan(&config, paused, &mut scanner);
+                    next_scan = Instant::now() + scan_interval(&config);
+                }
+                Ok(Command::Stop) => {
+                    low.restore(&tx, "程序退出");
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= next_scan {
+                        scan(&config, paused, &mut scanner);
+                        next_scan = Instant::now() + scan_interval(&config);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    low.restore(&tx, "监控线程结束");
+                    break;
+                }
             }
-            low_power_tick(&config, &mut low, &tx);
+            low.tick(&config, &tx);
         }
     })
 }
@@ -216,44 +231,149 @@ pub fn spawn(mut config: Config, logical_cpus: usize, rx: Receiver<Command>, tx:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{affinity::AffinityMode, config::MatchMode, priority::Priority};
+    use std::sync::mpsc::channel;
 
-    fn threshold_minutes(minutes: u64) -> Duration {
-        Duration::from_secs(minutes * 60)
+    fn rule(name: &str) -> ProcessRule {
+        ProcessRule {
+            name: name.into(),
+            enabled: true,
+            affinity: AffinityMode::None,
+            cpus: vec![],
+            priority: Priority::Normal,
+            match_mode: MatchMode::AllInstances,
+            path: None,
+        }
+    }
+
+    fn config(rules: Vec<ProcessRule>) -> Config {
+        Config { processes: rules, ..Config::default() }
+    }
+
+    fn process(pid: u32, name: &str, start_time: u64) -> ProcessInfo {
+        ProcessInfo { pid, name: name.into(), path: None, start_time }
+    }
+
+    fn result(item: &ProcessInfo, ok: bool, message: &str) -> ApplyResult {
+        ApplyResult { pid: item.pid, ok, message: message.into() }
+    }
+
+    fn applied_events(rx: &Receiver<Event>) -> usize {
+        rx.try_iter().filter(|event| matches!(event, Event::Applied { .. })).count()
     }
 
     #[test]
-    fn idle_shorter_than_threshold_keeps_current_plan() {
-        let limit = threshold_minutes(10);
-        assert_eq!(decide(true, Some(Duration::from_secs(59)), limit, false), LowPowerAction::Idle);
-        assert_eq!(decide(true, Some(Duration::from_secs(9 * 60)), limit, false), LowPowerAction::Idle);
-    }
-
-    #[test]  // 恰好到达阈值即进入低功耗
-    fn reaching_threshold_enters_low_power() {
-        let limit = threshold_minutes(10);
-        assert_eq!(decide(true, Some(limit), limit, false), LowPowerAction::Enter);
-        assert_eq!(decide(true, Some(Duration::from_secs(11 * 60)), limit, false), LowPowerAction::Enter);
-    }
-
-    #[test]
-    fn activity_restores_previous_plan_only_once() {
-        let limit = threshold_minutes(10);
-        assert_eq!(decide(true, Some(Duration::from_secs(1)), limit, true), LowPowerAction::Restore);
-        // 已还原后再次出现输入不应重复触发还原（避免重复写电源计划）
-        assert_eq!(decide(true, Some(Duration::from_secs(1)), limit, false), LowPowerAction::Idle);
-    }
-
-    #[test]
-    fn disabled_mode_restores_and_stops_reacting() {
-        let limit = threshold_minutes(10);
-        assert_eq!(decide(false, Some(Duration::from_secs(3600)), limit, true), LowPowerAction::Restore);
-        assert_eq!(decide(false, Some(Duration::from_secs(3600)), limit, false), LowPowerAction::Idle);
+    fn successful_applies_are_cached_and_exited_processes_pruned() {
+        let cfg = config(vec![rule("demo.exe")]);
+        let (tx, _rx) = channel();
+        let mut scanner = Scanner::default();
+        let mut calls = 0;
+        let now = Instant::now();
+        let mut items = vec![process(42, "demo.exe", 1)];
+        for _ in 0..3 {
+            scanner.scan(&cfg, &items, true, now, &tx, |item, _| {
+                calls += 1;
+                result(item, true, "应用成功")
+            });
+        }
+        assert_eq!(calls, 1, "成功应用后未缓存");
+        items[0].start_time = 2;
+        scanner.scan(&cfg, &items, true, now, &tx, |item, _| {
+            calls += 1;
+            result(item, true, "应用成功")
+        });
+        assert_eq!(calls, 2, "PID 复用导致新进程被跳过");
+        assert_eq!(scanner.applied.len(), 1, "旧进程缓存未清理");
+        scanner.scan(&cfg, &[], true, now, &tx, |item, _| result(item, true, ""));
+        assert!(scanner.applied.is_empty() && scanner.failures.is_empty(), "已退出进程未清理");
     }
 
     #[test]
-    fn unknown_idle_duration_never_switches() {
-        let limit = threshold_minutes(10);
-        assert_eq!(decide(true, None, limit, false), LowPowerAction::Idle);
-        assert_eq!(decide(true, None, limit, true), LowPowerAction::Idle);
+    fn repeated_failures_back_off_and_log_once() {
+        let cfg = config(vec![rule("demo.exe")]);
+        let (tx, rx) = channel();
+        let mut scanner = Scanner::default();
+        let items = vec![process(42, "demo.exe", 1)];
+        let mut calls = 0;
+        let start = Instant::now();
+        let mut scan_at = |seconds: u64, message: &str, calls: &mut usize| {
+            scanner.scan(&cfg, &items, true, start + Duration::from_secs(seconds), &tx, |item, _| {
+                *calls += 1;
+                result(item, false, message)
+            });
+        };
+        scan_at(0, "拒绝访问", &mut calls);
+        scan_at(4, "拒绝访问", &mut calls);
+        assert_eq!(calls, 1, "失败后立即重试");
+        scan_at(5, "拒绝访问", &mut calls);
+        assert_eq!(calls, 2, "失败后未在五秒重试");
+        scan_at(14, "拒绝访问", &mut calls);
+        assert_eq!(calls, 2, "第二次失败后应等待 10 秒");
+        scan_at(15, "拒绝访问", &mut calls);
+        assert_eq!(calls, 3);
+        assert_eq!(applied_events(&rx), 1, "相同失败原因重复记录日志");
+        scan_at(35, "其他错误", &mut calls);
+        assert_eq!(applied_events(&rx), 1, "失败原因变化时应记录");
+    }
+
+    #[test]
+    fn config_change_only_invalidates_changed_rules() {
+        let old = config(vec![rule("a.exe"), rule("b.exe")]);
+        let (tx, _rx) = channel();
+        let mut scanner = Scanner::default();
+        let items = vec![process(1, "a.exe", 1), process(2, "b.exe", 1)];
+        scanner.scan(&old, &items, true, Instant::now(), &tx, |item, _| result(item, true, ""));
+        let mut new = old.clone();
+        new.processes[1].priority = Priority::High;
+        new.general.minimize_to_tray = false;
+        scanner.retain_unchanged(&old, &new);
+        let mut applied = Vec::new();
+        scanner.scan(&new, &items, true, Instant::now(), &tx, |item, _| {
+            applied.push(item.pid);
+            result(item, true, "")
+        });
+        assert_eq!(applied, vec![2], "未修改的规则不应重新应用");
+        let mut disabled = new.clone();
+        disabled.general.enabled = false;
+        scanner.retain_unchanged(&new, &disabled);
+        assert!(scanner.applied.is_empty(), "切换自动监控后应全部重新应用");
+    }
+
+    #[test]
+    fn paused_scan_refreshes_snapshots_without_applying() {
+        let cfg = config(vec![rule("demo.exe")]);
+        let (tx, rx) = channel();
+        let mut scanner = Scanner::default();
+        scanner.scan(&cfg, &[process(7, "demo.exe", 1)], false, Instant::now(), &tx, |_, _| {
+            panic!("暂停时不应修改进程")
+        });
+        let snapshots: Vec<_> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Snapshot { rules } => Some(rules),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0][0].pids, vec![7]);
+        scanner.scan(&cfg, &[process(7, "demo.exe", 1)], false, Instant::now(), &tx, |_, _| unreachable!());
+        assert_eq!(rx.try_iter().count(), 0, "快照未变化时不应重复发送");
+    }
+
+    #[test]
+    fn disabled_rules_keep_original_indices() {
+        let mut disabled = rule("demo.exe");
+        disabled.enabled = false;
+        let cfg = config(vec![rule("demo.exe"), disabled, rule("demo.exe")]);
+        let (tx, _rx) = channel();
+        let mut scanner = Scanner::default();
+        let mut calls = 0;
+        scanner.scan(&cfg, &[process(42, "demo.exe", 1)], true, Instant::now(), &tx, |item, _| {
+            calls += 1;
+            result(item, true, "")
+        });
+        let snapshots = scanner.last_snapshots.unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(snapshots.iter().map(|s| s.index).collect::<Vec<_>>(), vec![0, 2]);
     }
 }
