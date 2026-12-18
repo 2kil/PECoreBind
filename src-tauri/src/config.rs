@@ -32,7 +32,20 @@ pub struct ProcessRule {
     pub match_mode: MatchMode,
     #[serde(default)]
     pub path: Option<String>,
+    /// 磁盘读写合计限速，单位 KB/s（1 KB = 1024 字节），0 表示不限速。
+    #[serde(default)]
+    pub disk_limit: u64,
 }
+
+impl ProcessRule {
+    pub fn has_disk_limit(&self) -> bool {
+        self.disk_limit > 0
+    }
+}
+
+/// 磁盘限速的取值范围（KB/s）。过低的限速会让进程的每次读写都长时间排队。
+pub const DISK_LIMIT_MIN_KB: u64 = 64;
+pub const DISK_LIMIT_MAX_KB: u64 = 10 * 1024 * 1024;
 fn enabled_default() -> bool {
     true
 }
@@ -169,6 +182,10 @@ pub fn log_path() -> PathBuf {
 pub fn low_power_state_path() -> PathBuf {
     config_path().with_file_name("low_power_state.toml")
 }
+/// 记录已设置磁盘限速的进程，异常退出后下次启动时据此解除限速，避免规则删除后限速仍然残留。
+pub fn disk_limit_state_path() -> PathBuf {
+    config_path().with_file_name("disk_limit_state.toml")
+}
 
 pub fn load() -> Result<Config, AppError> {
     load_from(&config_path())
@@ -262,6 +279,12 @@ pub fn rule_errors(rule: &ProcessRule, cpus: usize) -> Vec<String> {
     {
         errors.push(format!("{}：指定路径不能为空", rule.name));
     }
+    if rule.disk_limit != 0 && !(DISK_LIMIT_MIN_KB..=DISK_LIMIT_MAX_KB).contains(&rule.disk_limit) {
+        errors.push(format!(
+            "{}：磁盘读写限速需在 {DISK_LIMIT_MIN_KB} KB/s ~ 10 GB/s 之间（0 表示不限速）",
+            rule.name
+        ));
+    }
     errors
 }
 
@@ -327,6 +350,7 @@ mod tests {
             priority: Priority::Normal,
             match_mode: MatchMode::AllInstances,
             path: None,
+            disk_limit: 0,
         }
     }
 
@@ -481,5 +505,24 @@ mod tests {
         assert_eq!(load_from(&path).unwrap(), config);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "临时文件未清理");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_rules_have_no_disk_limit() {
+        let c: Config = toml::from_str("[[processes]]\nname = \"a.exe\"\n").unwrap();
+        assert_eq!(c.processes[0].disk_limit, 0);
+        assert!(!c.processes[0].has_disk_limit());
+    }
+
+    #[test]
+    fn disk_limit_range_is_validated() {
+        let check = |limit: u64| rule_errors(&ProcessRule { disk_limit: limit, ..rule("a.exe") }, 8);
+        assert!(check(0).is_empty());
+        assert!(check(DISK_LIMIT_MIN_KB).is_empty());
+        assert!(check(DISK_LIMIT_MAX_KB).is_empty());
+        let low = check(DISK_LIMIT_MIN_KB - 1);
+        assert_eq!(low.len(), 1);
+        assert!(low[0].contains("磁盘读写限速"));
+        assert_eq!(check(DISK_LIMIT_MAX_KB + 1).len(), 1);
     }
 }

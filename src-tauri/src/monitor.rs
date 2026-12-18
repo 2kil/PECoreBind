@@ -1,12 +1,14 @@
 use crate::{
     affinity::CpuTopology,
     config::{self, Config, ProcessRule},
+    disk_limit::{self, Controller as DiskLimiter, SystemOps},
     low_power::LowPowerController,
     power::SystemPower,
     process::{self, ApplyResult, ProcessInfo},
 };
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     thread,
@@ -43,6 +45,7 @@ pub enum Event {
     Status { message: String, paused: bool },
     Snapshot { rules: Vec<RuleSnapshot> },
     LowPower { active: bool, plan: Option<String>, message: String },
+    DiskLimit { message: String },
 }
 
 fn scan_interval(config: &Config) -> Duration {
@@ -164,6 +167,8 @@ pub fn spawn(
         let mut scanner = Scanner::default();
         let mut system = sysinfo::System::new();
         let mut low = LowPowerController::new(SystemPower, Some(config::low_power_state_path()));
+        let disk = RefCell::new(DiskLimiter::new(SystemOps, Some(config::disk_limit_state_path())));
+        disk.borrow_mut().recover(&tx);
         let mut scan = |config: &Config, paused: bool, scanner: &mut Scanner| {
             let processes = if config.processes.iter().any(|rule| rule.enabled) {
                 process::list_processes_with_system(&mut system)
@@ -174,6 +179,8 @@ pub fn spawn(
             scanner.scan(config, &processes, apply, Instant::now(), &tx, |item, rule| {
                 process::apply(item, rule, topology)
             });
+            let targets = if apply { disk_limit::targets_from(config, &processes) } else { Vec::new() };
+            disk.borrow_mut().set_targets(targets, &tx);
         };
         low.recover(&tx);
         scan(&config, paused, &mut scanner);
@@ -199,6 +206,7 @@ pub fn spawn(
                 }
                 Ok(Command::Pause) => {
                     paused = true;
+                    disk.borrow_mut().set_targets(Vec::new(), &tx);
                     let _ = tx.send(Event::Status { message: "监控已暂停".into(), paused });
                 }
                 Ok(Command::Resume) => {
@@ -225,6 +233,7 @@ pub fn spawn(
             }
             low.tick(&config, &tx);
         }
+        disk.borrow_mut().release_all();
     })
 }
 
@@ -243,6 +252,7 @@ mod tests {
             priority: Priority::Normal,
             match_mode: MatchMode::AllInstances,
             path: None,
+            disk_limit: 0,
         }
     }
 

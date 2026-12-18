@@ -2,6 +2,7 @@
 
 mod affinity;
 mod config;
+mod disk_limit;
 mod error;
 mod logger;
 mod low_power;
@@ -39,6 +40,7 @@ pub struct RuntimeStatus {
     pub logical_cpus: usize,
     pub processor_group_supported: bool,
     pub permission_denied: bool,
+    pub elevated: bool,
     pub config_error: Option<String>,
 }
 
@@ -57,7 +59,7 @@ fn auto_save(state: &AppState, config: &Config) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn save_config(mut config: Config, state: State<'_, AppState>) -> Result<(), String> {
+async fn save_config(mut config: Config, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let cpus = state.runtime.lock().map_err(|e| e.to_string())?.logical_cpus;
     let errors = config::validate(&config, cpus);
     if !errors.is_empty() { return Err(errors.join("\n")); }
@@ -76,6 +78,7 @@ async fn save_config(mut config: Config, state: State<'_, AppState>) -> Result<(
         runtime.config_error = None;
     }
     state.monitor_tx.lock().map_err(|e| e.to_string())?.send(Command::SetConfig(config)).map_err(|e| e.to_string())?;
+    request_tray_refresh(&app);
     Ok(())
 }
 
@@ -106,7 +109,13 @@ fn scan_now(state: State<'_, AppState>) -> Result<(), String> { state.monitor_tx
 fn apply_all(state: State<'_, AppState>) -> Result<(), String> { scan_now(state) }
 
 #[tauri::command]
-fn set_monitor_paused(paused: bool, state: State<'_, AppState>) -> Result<(), String> {
+fn set_monitor_paused(paused: bool, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    set_paused(&state, paused)?;
+    request_tray_refresh(&app);
+    Ok(())
+}
+
+fn set_paused(state: &AppState, paused: bool) -> Result<(), String> {
     let command = if paused { Command::Pause } else { Command::Resume };
     state.monitor_tx.lock().map_err(|e| e.to_string())?.send(command).map_err(|e| e.to_string())?;
     state.runtime.lock().map_err(|e| e.to_string())?.paused = paused;
@@ -114,7 +123,7 @@ fn set_monitor_paused(paused: bool, state: State<'_, AppState>) -> Result<(), St
 }
 
 #[tauri::command]
-async fn set_start_with_windows(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+async fn set_start_with_windows(enabled: bool, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     // schtasks 每次调用约 250 毫秒，放到后台执行；以系统真实状态为准，避免计划任务被策略删除后界面仍显示已开启。
     let actual = blocking(move || startup::set_enabled(enabled).map(|()| startup::is_enabled())).await??;
     if actual != enabled { return Err(format!("开机启动注册失败：{}", if enabled { "计划任务不存在" } else { "计划任务仍然存在" })); }
@@ -123,6 +132,7 @@ async fn set_start_with_windows(enabled: bool, state: State<'_, AppState>) -> Re
     auto_save(&state, &next)?;
     *state.config.lock().map_err(|e| e.to_string())? = next;
     append_log(if enabled { "已开启开机启动（登录计划任务，最高权限）" } else { "已关闭开机启动" });
+    request_tray_refresh(&app);
     Ok(())
 }
 
@@ -176,6 +186,25 @@ fn current_time_text() -> String {
 #[cfg(not(windows))]
 fn current_time_text() -> String { "00:00:00".into() }
 
+#[cfg(windows)]
+fn is_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() { return false; }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0u32;
+        let queried = GetTokenInformation(token, TokenElevation, Some(std::ptr::from_mut(&mut elevation).cast()), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut size).is_ok();
+        let _ = CloseHandle(token);
+        queried && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_elevated() -> bool { false }
+
 fn timestamp_line(message: &str) -> String { format!("[{}] {}", current_time_text(), message) }
 
 #[tauri::command]
@@ -222,6 +251,7 @@ fn sync_startup_task(app: &tauri::AppHandle, autostart_launch: bool) {
     drop(config);
     if !enabled { append_log("开机启动的计划任务已不存在，已同步关闭该选项"); }
     let _ = app.emit("startup-changed", enabled);
+    request_tray_refresh(app);
 }
 
 fn append_log(message: &str) {
@@ -242,18 +272,69 @@ fn write_log(path: &Path, message: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 托盘菜单中随状态变化的条目，统一由 `refresh_tray` 在主线程更新。
+struct TrayMenu {
+    tray: tauri::tray::TrayIcon<tauri::Wry>,
+    status: tauri::menu::MenuItem<tauri::Wry>,
+    apply: tauri::menu::MenuItem<tauri::Wry>,
+    pause: tauri::menu::CheckMenuItem<tauri::Wry>,
+    startup: tauri::menu::CheckMenuItem<tauri::Wry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayState { enabled: bool, paused: bool, start_with_windows: bool }
+
+fn tray_status_text(tray: TrayState) -> &'static str {
+    if !tray.enabled { "自动监控已关闭" } else if tray.paused { "监控已暂停" } else { "监控运行中" }
+}
+
+fn current_tray_state(state: &AppState) -> TrayState {
+    let paused = state.runtime.lock().map(|runtime| runtime.paused).unwrap_or(false);
+    let (enabled, start_with_windows) = state.config.lock().map(|config| (config.general.enabled, config.general.start_with_windows)).unwrap_or((true, false));
+    TrayState { enabled, paused, start_with_windows }
+}
+
+/// 只能在主线程调用；其他线程请使用 `request_tray_refresh`。
+fn refresh_tray(app: &tauri::AppHandle) {
+    let (Some(menu), Some(state)) = (app.try_state::<TrayMenu>(), app.try_state::<AppState>()) else { return; };
+    let tray = current_tray_state(&state);
+    let status = tray_status_text(tray);
+    let _ = menu.status.set_text(format!("状态：{status}"));
+    let _ = menu.apply.set_enabled(tray.enabled && !tray.paused);
+    let _ = menu.pause.set_enabled(tray.enabled);
+    let _ = menu.pause.set_checked(tray.paused);
+    let _ = menu.startup.set_checked(tray.start_with_windows);
+    let _ = menu.tray.set_tooltip(Some(format!("270K Plus管理器 · {status}")));
+}
+
+/// 菜单接口会同步等待主线程；后台线程直接调用可能在退出等待线程结束时互相卡住，所以只投递到主线程执行。
+fn request_tray_refresh(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || refresh_tray(&handle));
+}
+
 fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
+    use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+    let status = MenuItem::with_id(app, "status", "状态：监控运行中", false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
-    let apply = MenuItem::with_id(app, "apply", "立即应用", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "暂停监控", true, None::<&str>)?;
-    let resume = MenuItem::with_id(app, "resume", "恢复监控", true, None::<&str>)?;
-    let startup_item = MenuItem::with_id(app, "startup", "切换开机启动", true, None::<&str>)?;
+    let apply = MenuItem::with_id(app, "apply", "立即扫描并应用", true, None::<&str>)?;
+    let pause = CheckMenuItem::with_id(app, "pause", "暂停监控", true, false, None::<&str>)?;
+    let startup_item = CheckMenuItem::with_id(app, "startup", "开机启动", true, false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &apply, &pause, &resume, &startup_item, &quit])?;
+    let menu = Menu::with_items(app, &[
+        &status,
+        &PredefinedMenuItem::separator(app)?,
+        &show,
+        &apply,
+        &PredefinedMenuItem::separator(app)?,
+        &pause,
+        &startup_item,
+        &PredefinedMenuItem::separator(app)?,
+        &quit,
+    ])?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))?;
-    TrayIconBuilder::new().icon(icon).menu(&menu).show_menu_on_left_click(false).tooltip("270K Plus管理器").on_tray_icon_event(|app, event| {
+    let tray = TrayIconBuilder::new().icon(icon).menu(&menu).show_menu_on_left_click(false).tooltip("270K Plus管理器").on_tray_icon_event(|app, event| {
         // 左键单击（含双击的首击）直接唤出主窗口；菜单改为仅在右键时弹出。
         let open = matches!(
             event,
@@ -264,8 +345,14 @@ fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
         match event.id().as_ref() {
             "show" => show_main_window(app),
             "apply" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Scan).ok()); } },
-            "pause" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Pause).ok()); } },
-            "resume" => { if let Some(state) = app.try_state::<AppState>() { let _ = state.monitor_tx.lock().ok().and_then(|tx| tx.send(Command::Resume).ok()); } },
+            "pause" => {
+                // 勾选状态以实际运行状态为准，点击后由 refresh_tray 重新同步。
+                if let Some(state) = app.try_state::<AppState>() {
+                    let paused = state.runtime.lock().map(|runtime| !runtime.paused).unwrap_or(true);
+                    if let Err(error) = set_paused(&state, paused) { append_log(&format!("托盘：切换暂停状态失败：{error}")); }
+                }
+                refresh_tray(app);
+            },
             "startup" => {
                 // schtasks 较慢，不在主线程（菜单回调）里执行。
                 let app = app.clone();
@@ -281,6 +368,7 @@ fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
                         Ok(()) => append_log("托盘：开机启动状态未生效，请检查计划任务「270K Plus管理器」"),
                         Err(error) => append_log(&format!("托盘：切换开机启动失败：{error}")),
                     }
+                    request_tray_refresh(&app);
                 });
             },
             // 收尾（保存窗口尺寸、还原电源计划）在 RunEvent::Exit 中统一处理。
@@ -288,6 +376,8 @@ fn create_tray(app: &mut tauri::App) -> tauri::Result<()> {
             _ => {}
         }
     }).build(app)?;
+    app.manage(TrayMenu { tray, status, apply, pause, startup: startup_item });
+    refresh_tray(app.handle());
     Ok(())
 }
 
@@ -332,7 +422,7 @@ pub fn run() {
     let state = AppState {
         config: Mutex::new(config.clone()),
         monitor_tx: Mutex::new(command_tx),
-        runtime: Mutex::new(RuntimeStatus { enabled: config.general.enabled, paused: false, logical_cpus, processor_group_supported: topology.single_group, permission_denied: false, config_error }),
+        runtime: Mutex::new(RuntimeStatus { enabled: config.general.enabled, paused: false, logical_cpus, processor_group_supported: topology.single_group, permission_denied: false, elevated: is_process_elevated(), config_error }),
         load_failed: AtomicBool::new(load_failed),
         monitor_thread: Mutex::new(Some(monitor_thread)),
         event_thread: Mutex::new(None),
@@ -407,8 +497,10 @@ fn handle_event(app: &tauri::AppHandle, event: Event) {
         Event::Status { message, paused } => {
             append_log(message);
             update_runtime(&|runtime| runtime.paused = *paused);
+            request_tray_refresh(app);
         }
         Event::LowPower { message, .. } => append_log(message),
+        Event::DiskLimit { message } => append_log(message),
         Event::Snapshot { .. } => {}
     }
     let _ = app.emit("monitor-event", event);
@@ -417,6 +509,15 @@ fn handle_event(app: &tauri::AppHandle, event: Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_status_prefers_disabled_over_paused() {
+        let state = |enabled, paused| TrayState { enabled, paused, start_with_windows: false };
+        assert_eq!(tray_status_text(state(true, false)), "监控运行中");
+        assert_eq!(tray_status_text(state(true, true)), "监控已暂停");
+        assert_eq!(tray_status_text(state(false, true)), "自动监控已关闭");
+        assert_eq!(tray_status_text(state(false, false)), "自动监控已关闭");
+    }
 
     #[test]
     fn log_timestamp_is_recognized() {

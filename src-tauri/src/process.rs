@@ -248,6 +248,7 @@ mod tests {
             priority: Priority::Normal,
             match_mode,
             path: path.map(Into::into),
+            disk_limit: 0,
         }
     }
 
